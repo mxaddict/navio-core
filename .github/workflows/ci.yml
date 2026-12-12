@@ -962,7 +962,7 @@ jobs:
             echo "::error::${loader} is missing; is libc6:armhf installed?"
             exit 1
           fi
-          if probe=$("${loader}" --version 2>&1); then
+          if false && probe=$("${loader}" --version 2>&1); then
             echo "::notice::armhf binaries run natively on this host"
             exit 0
           fi
