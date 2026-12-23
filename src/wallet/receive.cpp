@@ -376,6 +376,29 @@ void CachedTxGetAmounts(const CWallet& wallet, const CWalletTx& wtx,
     // reimported wallet that sees only the merged block tx would otherwise
     // net every intermediate change against the debit of the original coins.
     const std::set<uint256> spent_in_tx{OutputsSpentInTx(*wtx.tx)};
+
+    // A block tx disconnected from the chain, listed next to transactions that
+    // returned without it, reports only what they do not account for.
+    std::set<uint256> carried_inputs;
+    std::set<uint256> carried_outputs;
+    CAmount carried_fee{0};
+    if (const auto carriers{wallet.GetAggregateCarriers(wtx)}; !carriers.empty()) {
+        for (const CWalletTx* carrier : carriers) {
+            for (const CTxIn& txin : carrier->tx->vin) carried_inputs.insert(txin.prevout.hash);
+            for (const Outid& out_id : carrier->tx->GetOutputIds()) carried_outputs.insert(out_id.ToUint256());
+            // Its fee is part of the block tx's.
+            if (CachedTxGetDebit(wallet, *carrier, filter) > 0) carried_fee += carrier->m_own_fee.value_or(carrier->tx->GetBLSCTFee());
+        }
+        // An output one of them created and the rest spends is, to the rest,
+        // a coin like any other.
+        nDebit = 0;
+        for (const CTxIn& txin : wtx.tx->vin) {
+            const uint256& spent{txin.prevout.hash};
+            if (carried_inputs.contains(spent) || (spent_in_tx.contains(spent) && !carried_outputs.contains(spent))) continue;
+            nDebit += wallet.GetDebit(txin, filter);
+        }
+    }
+
     // Our coins this tx spends, for recognising served cover candidates that
     // return one of them to its own subaddress.
     OwnSpentCoins own_spent;
@@ -386,7 +409,9 @@ void CachedTxGetAmounts(const CWallet& wallet, const CWalletTx& wtx,
     {
         const CTxOut& txout = wtx.tx->vout[i];
         if (txout.tokenId != token_id) continue;
-        if (spent_in_tx.contains(wtx.tx->GetOutputId(i).ToUint256())) continue;
+        const uint256 out_id{wtx.tx->GetOutputId(i).ToUint256()};
+        // Likewise, one the rest created and one of them spends is unspent here.
+        if (carried_outputs.contains(out_id) || (spent_in_tx.contains(out_id) && !carried_inputs.contains(out_id))) continue;
         isminetype fIsMine = wallet.IsMine(txout);
         // Only need to handle txouts if AT LEAST one of these is true:
         //   1) they debit from us (sent)
@@ -472,7 +497,7 @@ void CachedTxGetAmounts(const CWallet& wallet, const CWalletTx& wtx,
         // for the sends a block tx replaces, to record m_own_fee; keep the
         // two in step.
         if (nDebit != nChange) {
-            const CAmount blsct_fee = wtx.m_own_fee.value_or(wtx.tx->GetBLSCTFee());
+            const CAmount blsct_fee = std::max<CAmount>(0, wtx.m_own_fee.value_or(wtx.tx->GetBLSCTFee()) - carried_fee);
             const CAmount sent_to_others = nDebit - nChange - blsct_fee;
             nFee = blsct_fee;
             COutputEntry output = {CNoDestination(), sent_to_others, -1, {}};

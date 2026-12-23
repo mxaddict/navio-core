@@ -6,6 +6,7 @@
 
 #include <cassert>
 #include <core_memusage.h>
+#include <kernel/block_components.h>
 #include <memusage.h>
 #include <primitives/transaction.h>
 #include <util/hasher.h>
@@ -36,6 +37,7 @@ std::vector<CTransactionRef> DisconnectedBlockTransactions::LimitMemoryUsage()
         evicted.emplace_back(queuedTx.front());
         cachedInnerUsage -= RecursiveDynamicUsage(queuedTx.front());
         iters_by_txid.erase(queuedTx.front()->GetHash());
+        m_known_components.erase(queuedTx.front()->GetHash());
         queuedTx.pop_front();
     }
     return evicted;
@@ -50,35 +52,64 @@ size_t DisconnectedBlockTransactions::DynamicMemoryUsage() const
 {
     iters_by_txid.reserve(iters_by_txid.size() + vtx.size());
     for (auto block_it = vtx.rbegin(); block_it != vtx.rend(); ++block_it) {
-        auto it = queuedTx.insert(queuedTx.end(), *block_it);
-        auto [_, inserted] = iters_by_txid.emplace((*block_it)->GetHash(), it);
-        assert(inserted); // callers may never pass multiple transactions with the same txid
+        auto [entry, inserted] = iters_by_txid.try_emplace((*block_it)->GetHash());
+        if (!inserted) continue;
+        entry->second = queuedTx.insert(queuedTx.end(), *block_it);
         cachedInnerUsage += RecursiveDynamicUsage(*block_it);
     }
     return LimitMemoryUsage();
 }
 
-void DisconnectedBlockTransactions::removeForBlock(const std::vector<CTransactionRef>& vtx)
+void DisconnectedBlockTransactions::SetKnownComponents(const uint256& txid, std::vector<CTransactionRef> components)
 {
+    if (iters_by_txid.contains(txid)) m_known_components.insert_or_assign(txid, std::move(components));
+}
+
+std::vector<CTransactionRef> DisconnectedBlockTransactions::removeForBlock(const std::vector<CTransactionRef>& vtx)
+{
+    std::vector<CTransactionRef> contained;
     // Short-circuit in the common case of a block being added to the tip
     if (queuedTx.empty()) {
-        return;
+        return contained;
     }
     for (const auto& tx : vtx) {
         auto iter = iters_by_txid.find(tx->GetHash());
         if (iter != iters_by_txid.end()) {
             auto list_iter = iter->second;
             iters_by_txid.erase(iter);
+            m_known_components.erase(tx->GetHash());
             cachedInnerUsage -= RecursiveDynamicUsage(*list_iter);
             queuedTx.erase(list_iter);
         }
     }
+
+    const BlockOutids block_outids{vtx};
+    // From the back, where the earliest confirmed are.
+    for (auto it = queuedTx.end(); it != queuedTx.begin();) {
+        --it;
+        if (!(*it)->IsBLSCT() || !block_outids.Contains(**it)) continue;
+        contained.push_back(*it);
+        iters_by_txid.erase((*it)->GetHash());
+        m_known_components.erase((*it)->GetHash());
+        cachedInnerUsage -= RecursiveDynamicUsage(*it);
+        it = queuedTx.erase(it);
+    }
+    // An aggregate still queued may have had some of its components confirmed.
+    for (auto& [txid, components] : m_known_components) {
+        std::erase_if(components, [&](const CTransactionRef& tx) {
+            if (!block_outids.Contains(*tx)) return false;
+            contained.push_back(tx);
+            return true;
+        });
+    }
+    return contained;
 }
 
 void DisconnectedBlockTransactions::clear()
 {
     cachedInnerUsage = 0;
     iters_by_txid.clear();
+    m_known_components.clear();
     queuedTx.clear();
 }
 

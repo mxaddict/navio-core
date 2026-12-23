@@ -370,6 +370,7 @@ public:
      *     "timesmart"       - serialized nTimeSmart value
      *     "ownhalf"         - serialized m_own_half_outputs value
      *     "ownfee"          - serialized m_own_fee value
+     *     "replaced"        - serialized m_replaced_txs value
      *     "spent"           - serialized vfSpent value that existed prior to
      *                         2014 (removed in commit 93a18a3)
      */
@@ -411,6 +412,13 @@ public:
      * every other tx, whose whole fee is reported.
      */
     std::optional<CAmount> m_own_fee;
+    /**
+     * The records of this wallet's sends and receives that a BLSCT block tx
+     * stands in for: by txid, each as the hex of its serialization. Kept so
+     * that they can be put back, unchanged, once one of the transactions the
+     * block tx merged returns to the mempool after a reorg.
+     */
+    std::map<uint256, std::string> m_replaced_txs;
     int64_t nOrderPos; //!< position in ordered transaction list
     std::multimap<int64_t, CWalletTx*>::const_iterator m_it_wtxOrdered;
 
@@ -442,6 +450,7 @@ public:
         fFromMe = false;
         m_own_half_outputs.clear();
         m_own_fee.reset();
+        m_replaced_txs.clear();
         fChangeCached = false;
         nChangeCached = 0;
         nOrderPos = -1;
@@ -487,6 +496,9 @@ public:
         if (m_own_fee) {
             mapValueCopy["ownfee"] = ToString(*m_own_fee);
         }
+        if (!m_replaced_txs.empty()) {
+            mapValueCopy["replaced"] = Join(m_replaced_txs, ",", [](const auto& entry) { return entry.first.GetHex() + entry.second; });
+        }
 
         std::vector<uint8_t> dummy_vector1; //!< Used to be vMerkleBranch
         std::vector<uint8_t> dummy_vector2; //!< Used to be vtxPrev
@@ -528,12 +540,20 @@ public:
             if (own_fee && MoneyRange(*own_fee)) m_own_fee = own_fee;
         }
 
+        if (const auto it_re = mapValue.find("replaced"); it_re != mapValue.end()) {
+            for (const std::string& entry : SplitString(it_re->second, ',')) {
+                const size_t txid_size{2 * uint256::size()};
+                if (entry.size() > txid_size && IsHex(entry)) m_replaced_txs.emplace(uint256S(entry.substr(0, txid_size)), entry.substr(txid_size));
+            }
+        }
+
         mapValue.erase("fromaccount");
         mapValue.erase("spent");
         mapValue.erase("n");
         mapValue.erase("timesmart");
         mapValue.erase("ownhalf");
         mapValue.erase("ownfee");
+        mapValue.erase("replaced");
     }
 
     void SetTx(CTransactionRef arg)

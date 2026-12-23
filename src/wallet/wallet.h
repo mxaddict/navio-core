@@ -461,6 +461,22 @@ private:
      * scan all of mapWallet for them. May hold txids no longer in mapWallet. */
     std::set<uint256> m_token_predicate_txs GUARDED_BY(cs_wallet);
 
+    /** Whether `wtx` is a block tx another party built that this wallet keeps
+     * a record of and that is neither confirmed nor in the mempool: its block
+     * was disconnected, and what it merged may return without it. */
+    bool IsStaleAggregate(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** The stale aggregates spending an input of `tx`. */
+    std::set<uint256> StaleAggregatesSpending(const CTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Put the records `aggregate` replaced back into mapWallet. */
+    void RestoreReplacedTxs(const CWalletTx& aggregate) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Whether other records carry every input and output of ours in the stale
+     * `aggregate`: live ones, or the ones it replaced. */
+    bool IsAggregateRedundant(const CWalletTx& aggregate) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Forget those of `aggregates` that are stale and redundant. */
+    void DropRedundantAggregates(const std::set<uint256>& aggregates) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** The output `outpoint` names, as far as this wallet knows it. */
+    const CTxOut* FindTxOut(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
     std::map<OutputType, ScriptPubKeyMan*> m_external_spk_managers;
     std::map<OutputType, ScriptPubKeyMan*> m_internal_spk_managers;
     std::unique_ptr<blsct::KeyMan> m_blsct_key_manager = nullptr;
@@ -935,6 +951,10 @@ public:
     }
 
     //! Get wallet transactions that conflict with given transaction (spend same outputs)
+    /** For a stale aggregate (IsStaleAggregate), the confirmed or in-mempool
+     * transactions merged into it, which already account for part of it; empty
+     * for any other tx. */
+    std::vector<const CWalletTx*> GetAggregateCarriers(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     std::set<uint256> GetConflicts(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     //! Check if a given transaction has any of its outputs spent by another transaction in the wallet

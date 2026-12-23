@@ -297,6 +297,32 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
     return true;
 }
 
+void Chainstate::ResubmitComponents(const CTransaction& aggregate, const std::vector<CTransactionRef>& components, std::vector<uint256>& added)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_mempool->cs);
+
+    std::set<uint256> returned_outputs;
+    for (const CTransactionRef& tx : components) {
+        const auto now{GetTime()};
+        if (AcceptToMemoryPool(*this, tx, /*accept_time=*/now, /*embargo_time=*/now, /*bypass_limits=*/true, /*test_accept=*/false).m_result_type ==
+            MempoolAcceptResult::ResultType::VALID) {
+            added.push_back(tx->GetHash());
+            for (const Outid& outid : tx->GetOutputIds()) returned_outputs.insert(outid);
+        } else {
+            m_mempool->removeRecursive(*tx, MemPoolRemovalReason::REORG);
+        }
+    }
+    // Spenders of what the rest of the aggregate created are orphans now.
+    for (const Outid& outid : aggregate.GetOutputIds()) {
+        const COutPoint outpoint{outid};
+        if (returned_outputs.contains(outid) || CoinsTip().HaveCoin(outpoint)) continue;
+        if (const CTransaction* spender{m_mempool->GetConflictTx(outpoint)}) {
+            m_mempool->removeRecursive(*spender, MemPoolRemovalReason::REORG);
+        }
+    }
+}
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool)
@@ -312,6 +338,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         // Iterate disconnectpool in reverse, so that we add transactions
         // back to the mempool starting with the earliest transaction that had
         // been previously seen in a block.
+        const auto known_components{disconnectpool.TakeKnownComponents()};
         const auto queuedTx = disconnectpool.take();
         auto it = queuedTx.rbegin();
         while (it != queuedTx.rend()) {
@@ -323,7 +350,13 @@ void Chainstate::MaybeUpdateMempoolForReorg(
                         MempoolAcceptResult::ResultType::VALID) {
                 // If the transaction doesn't make it in to the mempool, remove any
                 // transactions that depend on it (which would now be orphans).
-                m_mempool->removeRecursive(**it, MemPoolRemovalReason::REORG);
+                // For an aggregate the node knows part of, return that part.
+                const auto known{known_components.find((*it)->GetHash())};
+                if (fAddToMempool && known != known_components.end()) {
+                    ResubmitComponents(**it, known->second, vHashUpdate);
+                } else {
+                    m_mempool->removeRecursive(**it, MemPoolRemovalReason::REORG);
+                }
             } else if (m_mempool->exists(GenTxid::Txid((*it)->GetHash()))) {
                 vHashUpdate.push_back((*it)->GetHash());
             }
@@ -3580,11 +3613,18 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
     }
 
     if (disconnectpool && m_mempool) {
+        // An aggregate spends outputs it creates, and may be over the standard
+        // weight, so the mempool can refuse it: queue what it was built from.
+        const auto known{m_block_components.Get(pindexDelete->GetBlockHash())};
+        const bool all_known{known && AccountsForAggregate(*block.vtx[1], *known)};
         // Save transactions to re-add to mempool at end of reorg. If any entries are evicted for
         // exceeding memory limits, remove them and their descendants from the mempool.
-        for (auto&& evicted_tx : disconnectpool->AddTransactionsFromBlock(block.vtx)) {
+        for (auto&& evicted_tx : disconnectpool->AddTransactionsFromBlock(all_known ? *known : block.vtx)) {
             m_mempool->removeRecursive(*evicted_tx, MemPoolRemovalReason::REORG);
         }
+        // With only some known, the aggregate is queued, and they stand by
+        // for the mempool refusing it.
+        if (known && !all_known) disconnectpool->SetKnownComponents(block.vtx[1]->GetHash(), {known->begin() + 1, known->end()});
     }
 
     m_chain.SetTip(*pindexDelete->pprev);
@@ -3652,6 +3692,29 @@ static void RemoveTokenPredicateConflicts(CTxMemPool& mempool, const CBlock& blo
         LogPrint(BCLog::MEMPOOL, "Evicting %s: token predicate no longer valid at the tip\n", tx->GetHash().ToString());
         mempool.removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
     }
+}
+
+/**
+ * Keep the transactions the node knows the aggregate of `block` was built from,
+ * for a later disconnect. They are those the block just confirmed out of the
+ * reorg queue and out of the mempool; a queued one never depends on a mempool
+ * one. A transaction with no non-fee output counts only if it completes them.
+ */
+static void RememberBlockComponents(RecentBlockComponents& recent, const CBlock& block, const std::vector<CTransactionRef>& from_queue, const std::vector<CTransactionRef>& from_mempool, const std::vector<CTransactionRef>& fee_only)
+{
+    if (block.vtx.size() != 2 || !block.vtx[1]->IsBLSCT()) return;
+
+    std::vector<CTransactionRef> component_list{block.vtx[0]};
+    component_list.insert(component_list.end(), from_queue.begin(), from_queue.end());
+    component_list.insert(component_list.end(), from_mempool.begin(), from_mempool.end());
+    if (!fee_only.empty()) {
+        std::vector<CTransactionRef> completed{component_list};
+        completed.insert(completed.end(), fee_only.begin(), fee_only.end());
+        if (AccountsForAggregate(*block.vtx[1], completed)) component_list = std::move(completed);
+    }
+    if (component_list.size() == 1) return;
+
+    recent.Add(block.GetHash(), std::make_shared<const std::vector<CTransactionRef>>(std::move(component_list)));
 }
 
 static SteadyClock::duration time_connect_total{};
@@ -3773,8 +3836,11 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
              Ticks<MillisecondsDouble>(time_chainstate) / num_blocks_total);
     // Remove conflicting transactions from the mempool.;
     if (m_mempool) {
-        m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight);
-        disconnectpool.removeForBlock(blockConnecting.vtx);
+        // Before removeForBlock() evicts them as conflicts.
+        const auto fee_only{m_mempool->GetFeeOnlyInBlock(blockConnecting.vtx)};
+        const auto from_mempool{m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight)};
+        const auto from_queue{disconnectpool.removeForBlock(blockConnecting.vtx)};
+        RememberBlockComponents(m_block_components, blockConnecting, from_queue, from_mempool, fee_only);
         // Token predicates are the other way a block can conflict with
         // mempool txs: e.g. a mint of a capped token that just filled up.
         RemoveTokenPredicateConflicts(*m_mempool, blockConnecting, CoinsTip());

@@ -139,17 +139,6 @@ static void RefreshMempoolStatus(CWalletTx& tx, interfaces::Chain& chain)
     }
 }
 
-/**
- * Whether `tx` was merged into `block_tx` by aggregation
- * (blsct::AggregateTransactions): `block_tx` spends every input of `tx` and
- * creates every one of its non-fee outputs. Fee outputs are skipped because
- * aggregation folds them into a single new fee output. Sharing some outputs is
- * not enough: two senders can pick the same cover candidate, so another
- * sender's aggregate mined with it shares the candidate's output with ours
- * while our own half never lands. A tx with no non-fee output is never merged;
- * its inputs alone do not identify it. This is the rule CTxMemPool applies to
- * remove merged txs for a block (IsContainedIn() in txmempool.cpp).
- */
 //! Token-set keys the token-state predicates (CREATE/MINT/NFT_MINT) of tx's
 //! outputs touch; empty for a tx without any.
 static std::set<uint256> TokenPredicateKeys(const CTransaction& tx)
@@ -159,22 +148,6 @@ static std::set<uint256> TokenPredicateKeys(const CTransaction& tx)
         if (auto key = blsct::GetPredicateTokenKey(out.predicate)) keys.insert(*key);
     }
     return keys;
-}
-
-static bool IsMergedInto(const CTransaction& tx, const CTransaction& block_tx)
-{
-    for (const CTxIn& txin : tx.vin) {
-        const auto spent = [&](const CTxIn& block_in) { return block_in.prevout.hash == txin.prevout.hash; };
-        if (std::none_of(block_tx.vin.begin(), block_tx.vin.end(), spent)) return false;
-    }
-    const auto& block_created = block_tx.GetOutputIds();
-    bool has_output{false};
-    for (size_t i = 0; i < tx.vout.size(); ++i) {
-        if (tx.vout[i].IsFee()) continue;
-        if (std::find(block_created.begin(), block_created.end(), tx.GetOutputId(i)) == block_created.end()) return false;
-        has_output = true;
-    }
-    return has_output;
 }
 
 bool AddWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet)
@@ -901,6 +874,34 @@ void CWallet::SetMinVersion(enum WalletFeature nVersion, WalletBatch* batch_in)
     }
 }
 
+/**
+ * Whether `tx` was merged into `block_tx` by aggregation
+ * (blsct::AggregateTransactions): `block_tx` spends every input of `tx` and
+ * creates every one of its non-fee outputs. Fee outputs are skipped because
+ * aggregation folds them into a single new fee output. Sharing some outputs is
+ * not enough: two senders can pick the same cover candidate, so another
+ * sender's aggregate mined with it shares the candidate's output with ours
+ * while our own half never lands. A tx with no non-fee output is never merged;
+ * its inputs alone do not identify it. CTxMemPool removes merged txs for a
+ * block by the same test (BlockOutids::Contains()), which also refuses a tx
+ * without inputs.
+ */
+static bool IsMergedInto(const CTransaction& tx, const CTransaction& block_tx)
+{
+    for (const CTxIn& txin : tx.vin) {
+        const auto spent = [&](const CTxIn& block_in) { return block_in.prevout.hash == txin.prevout.hash; };
+        if (std::none_of(block_tx.vin.begin(), block_tx.vin.end(), spent)) return false;
+    }
+    const auto& block_created = block_tx.GetOutputIds();
+    bool has_output{false};
+    for (size_t i = 0; i < tx.vout.size(); ++i) {
+        if (tx.vout[i].IsFee()) continue;
+        if (std::find(block_created.begin(), block_created.end(), tx.GetOutputId(i)) == block_created.end()) return false;
+        has_output = true;
+    }
+    return has_output;
+}
+
 std::set<uint256> CWallet::GetConflicts(const uint256& txid) const
 {
     std::set<uint256> result;
@@ -917,8 +918,14 @@ std::set<uint256> CWallet::GetConflicts(const uint256& txid) const
         if (mapTxSpends.count(txin.prevout) <= 1)
             continue; // No conflict if zero or one spends
         range = mapTxSpends.equal_range(txin.prevout);
-        for (TxSpends::const_iterator _it = range.first; _it != range.second; ++_it)
+        for (TxSpends::const_iterator _it = range.first; _it != range.second; ++_it) {
+            // A tx merged into another spends the same coins without
+            // conflicting with it.
+            const auto other = mapWallet.find(_it->second);
+            if (wtx.tx->IsBLSCT() && other != mapWallet.end() && other != it &&
+                (IsMergedInto(*wtx.tx, *other->second.tx) || IsMergedInto(*other->second.tx, *wtx.tx))) continue;
             result.insert(_it->second);
+        }
     }
     return result;
 }
@@ -1331,10 +1338,10 @@ CWalletOutput* CWallet::AddToWallet(const COutPoint& outpoint, CTxOutRef out, co
     // into a block transaction confirms under that transaction's hash. An
     // unconfirmed holder replaces any holder that is not confirmed, so the
     // latest mempool transaction carrying the output is named -- after a block
-    // disconnect, typically the block transaction back in the mempool, which
-    // the merged send conflicts with; if the block transaction does not get
-    // back and the send is rebroadcast, the send is named again. The spend-only
-    // path (out == nullptr) is about another transaction and changes nothing.
+    // disconnect, the send again, or the block transaction if the node did not
+    // know everything it held and put it back, which the merged send conflicts
+    // with: if the block transaction does not get back and the send is
+    // rebroadcast, the send is named again. The spend-only path (out == nullptr) is about another transaction and changes nothing.
     if (out != nullptr && !txid.IsNull() && wout.m_txid != txid) {
         const bool confirmed_holder{std::holds_alternative<TxStateConfirmed>(state)};
         const bool mempool_holder{std::holds_alternative<TxStateInMempool>(state)};
@@ -1779,6 +1786,7 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                 // this branch returns before.
                 std::set<uint256> merged;
                 std::set<uint256> conflicted;
+                const std::set<uint256> aggregates{StaleAggregatesSpending(tx)};
                 for (const CTxIn& txin : tx.vin) {
                     const auto range = mapTxSpends.equal_range(txin.prevout);
                     for (auto it_spend = range.first; it_spend != range.second; ++it_spend) {
@@ -1788,7 +1796,7 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                         if (wit == mapWallet.end()) continue;
                         if (IsMergedInto(*wit->second.tx, tx)) {
                             if (!wit->second.isConfirmed()) merged.insert(spender);
-                        } else if (conflicted.insert(spender).second) {
+                        } else if (!(IsStaleAggregate(wit->second) && IsMergedInto(tx, *wit->second.tx)) && conflicted.insert(spender).second) {
                             WalletLogPrintf("Transaction %s (in block %s) conflicts with wallet transaction %s (both spend %s)\n", tx.GetHash().ToString(), conf->confirmed_block_hash.ToString(), spender.ToString(), txin.prevout.hash.ToString());
                         }
                     }
@@ -1976,7 +1984,10 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                 const auto range = mapTxSpends.equal_range(txin.prevout);
                 for (auto it_spend = range.first; it_spend != range.second; ++it_spend) {
                     const auto wit = mapWallet.find(it_spend->second);
-                    if (wit == mapWallet.end() || !wit->second.isConflicted()) {
+                    // Nor does a block tx out of the chain and the mempool
+                    // stand in for a transaction it merged, which is back.
+                    if (wit == mapWallet.end() || (!wit->second.isConflicted() &&
+                                                   !(IsStaleAggregate(wit->second) && IsMergedInto(tx, *wit->second.tx)))) {
                         spend_already_tracked = true;
                         break;
                     }
@@ -1989,11 +2000,18 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                     throw std::runtime_error("DB error adding wallet transaction, write failed");
                 }
             }
+            if (std::holds_alternative<TxStateConfirmed>(tx_state)) DropRedundantAggregates(StaleAggregatesSpending(tx));
             return true;
         }
         std::vector<uint256> vHashToZap;
+        std::set<uint256> kept_aggregates;
 
         if (auto* conf = std::get_if<TxStateConfirmed>(&state)) {
+            // A block tx disconnected earlier in this reorg is about to be
+            // conflicted: first put back what only it records.
+            if (tx.IsBLSCT()) {
+                for (const uint256& txid : StaleAggregatesSpending(tx)) RestoreReplacedTxs(mapWallet.at(txid));
+            }
             for (const CTxIn& txin : tx.vin) {
                 std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range = mapTxSpends.equal_range(txin.prevout);
                 while (range.first != range.second) {
@@ -2001,6 +2019,11 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                         if (!tx.IsBLSCT()) {
                             WalletLogPrintf("Transaction %s (in block %s) conflicts with wallet transaction %s (both spend %s)\n", tx.GetHash().ToString(), conf->confirmed_block_hash.ToString(), range.first->second.ToString(), range.first->first.hash.ToString());
                             MarkConflicted(conf->confirmed_block_hash, conf->confirmed_block_height, range.first->second);
+                        } else if (const auto wit = mapWallet.find(range.first->second);
+                                   wit != mapWallet.end() && IsStaleAggregate(wit->second) && IsMergedInto(tx, *wit->second.tx)) {
+                            // Part of it confirmed: what else it holds stays
+                            // recorded.
+                            kept_aggregates.insert(range.first->second);
                         } else {
                             vHashToZap.push_back(range.first->second);
                         }
@@ -2065,6 +2088,21 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
             if (!merged_txs.empty() && merged_debit == GetDebit(tx, ISMINE_ALL)) own_fee = merged_fee;
         }
 
+        // Keep the records the block tx replaces, to put back after a reorg. A
+        // replaced block tx hands on the ones it replaced instead.
+        std::map<uint256, std::string> replaced;
+        for (const uint256& hash : vHashToZap) {
+            const auto it = mapWallet.find(hash);
+            if (it == mapWallet.end() || !IsMergedInto(*it->second.tx, tx)) continue;
+            if (!it->second.m_replaced_txs.empty()) {
+                replaced.insert(it->second.m_replaced_txs.begin(), it->second.m_replaced_txs.end());
+                continue;
+            }
+            DataStream stream{};
+            stream << it->second;
+            replaced.emplace(hash, HexStr(stream));
+        }
+
         std::vector<uint256> vHashOut;
 
         if (vHashToZap.size() > 0 && ZapSelectTx(vHashToZap, vHashOut) != DBErrors::LOAD_OK) {
@@ -2124,9 +2162,9 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
             // which means user may have to call abandontransaction again
             TxState tx_state = std::visit([](auto&& s) -> TxState { return s; }, state);
             const auto record_own_fee = [&](CWalletTx& wtx, bool) {
-                if (!own_fee) return false;
-                wtx.m_own_fee = own_fee;
-                return true;
+                if (own_fee) wtx.m_own_fee = own_fee;
+                wtx.m_replaced_txs.insert(replaced.begin(), replaced.end());
+                return own_fee || !replaced.empty();
             };
             CWalletTx* wtx = AddToWallet(MakeTransactionRef(tx), tx_state, record_own_fee, /*fFlushOnClose=*/false, rescanning_old_block);
             if (!wtx) {
@@ -2134,6 +2172,7 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                 // As we only store arriving transaction in this process, and we don't want an inconsistent state, let's throw an error.
                 throw std::runtime_error("DB error adding transaction to wallet, write failed");
             }
+            DropRedundantAggregates(kept_aggregates);
 
             return true;
         }
@@ -2295,9 +2334,138 @@ void CWallet::SyncTransaction(const CTransactionRef& ptx, const SyncTxState& sta
     MarkInputsDirty(ptx);
 }
 
+bool CWallet::IsStaleAggregate(const CWalletTx& wtx) const
+{
+    // A tx this wallet built or broadcast is its own record of a payment, and
+    // is never treated as standing in for others.
+    return wtx.tx->IsBLSCT() && !wtx.IsCoinBase() && !wtx.fFromMe && wtx.m_own_half_outputs.empty() &&
+           !wtx.isConfirmed() && !wtx.InMempool() && !wtx.isConflicted();
+}
+
+std::set<uint256> CWallet::StaleAggregatesSpending(const CTransaction& tx) const
+{
+    std::set<uint256> aggregates;
+    for (const CTxIn& txin : tx.vin) {
+        const auto range = mapTxSpends.equal_range(txin.prevout);
+        for (auto it = range.first; it != range.second; ++it) {
+            const auto wit = mapWallet.find(it->second);
+            if (wit != mapWallet.end() && it->second != tx.GetHash() && IsStaleAggregate(wit->second)) aggregates.insert(it->second);
+        }
+    }
+    return aggregates;
+}
+
+const CTxOut* CWallet::FindTxOut(const COutPoint& outpoint) const
+{
+    if (const CWalletTx* wtx{GetWalletTxFromOutpoint(outpoint)}) {
+        const auto index{wtx->GetOutputIndexFromHash(outpoint)};
+        if (index >= 0 && static_cast<size_t>(index) < wtx->tx->vout.size()) return &wtx->tx->vout[index];
+    }
+    const auto it = mapOutputs.find(outpoint);
+    return it == mapOutputs.end() ? nullptr : it->second.out.get();
+}
+
+void CWallet::RestoreReplacedTxs(const CWalletTx& aggregate)
+{
+    for (const auto& [txid, record] : aggregate.m_replaced_txs) {
+        if (mapWallet.contains(txid)) continue;
+        const bool loaded{LoadToWallet(txid, [&record = record](CWalletTx& wtx, bool) {
+            DataStream stream{ParseHex(record)};
+            stream >> wtx;
+            wtx.m_state = TxStateInactive{};
+            return true;
+        })};
+        if (!loaded || !WalletBatch(GetDatabase()).WriteTx(mapWallet.at(txid))) {
+            throw std::runtime_error("DB error restoring a replaced wallet transaction");
+        }
+        MarkInputsDirty(mapWallet.at(txid).tx);
+        NotifyTransactionChanged(txid, CT_NEW);
+    }
+}
+
+std::vector<const CWalletTx*> CWallet::GetAggregateCarriers(const CWalletTx& wtx) const
+{
+    std::vector<const CWalletTx*> carriers;
+    if (!IsStaleAggregate(wtx)) return carriers;
+    std::set<uint256> seen{wtx.GetHash()};
+    for (const CTxIn& txin : wtx.tx->vin) {
+        const auto range = mapTxSpends.equal_range(txin.prevout);
+        for (auto it = range.first; it != range.second; ++it) {
+            const auto wit = mapWallet.find(it->second);
+            if (wit == mapWallet.end() || !seen.insert(it->second).second) continue;
+            const CWalletTx& other{wit->second};
+            if ((other.isConfirmed() || other.InMempool()) && IsMergedInto(*other.tx, *wtx.tx)) carriers.push_back(&other);
+        }
+    }
+    return carriers;
+}
+
+bool CWallet::IsAggregateRedundant(const CWalletTx& aggregate) const
+{
+    // A record nothing was ever merged into stands for itself, whatever now
+    // spends its inputs.
+    if (aggregate.m_replaced_txs.empty() && GetAggregateCarriers(aggregate).empty()) return false;
+
+    std::vector<const CWalletTx*> carriers;
+    for (const auto& [txid, record] : aggregate.m_replaced_txs) {
+        const auto it = mapWallet.find(txid);
+        if (it != mapWallet.end() && !it->second.isAbandoned() && !it->second.isConflicted()) carriers.push_back(&it->second);
+    }
+    for (const CTxIn& txin : aggregate.tx->vin) {
+        const auto range = mapTxSpends.equal_range(txin.prevout);
+        for (auto it = range.first; it != range.second; ++it) {
+            const auto wit = mapWallet.find(it->second);
+            if (wit == mapWallet.end() || it->second == aggregate.GetHash()) continue;
+            if (wit->second.isConfirmed() || wit->second.InMempool()) carriers.push_back(&wit->second);
+        }
+    }
+    std::set<uint256> spent;
+    std::set<uint256> created;
+    for (const CWalletTx* carrier : carriers) {
+        for (const CTxIn& txin : carrier->tx->vin) spent.insert(txin.prevout.hash);
+        for (const Outid& out_id : carrier->tx->GetOutputIds()) created.insert(out_id.ToUint256());
+    }
+    for (const CTxIn& txin : aggregate.tx->vin) {
+        if (spent.contains(txin.prevout.hash)) continue;
+        const CTxOut* out{FindTxOut(txin.prevout)};
+        if (out && IsMine(*out)) return false;
+    }
+    for (size_t i = 0; i < aggregate.tx->vout.size(); ++i) {
+        const CTxOut& out{aggregate.tx->vout[i]};
+        const uint256 out_id{aggregate.tx->GetOutputId(i).ToUint256()};
+        if (out.IsFee() || created.contains(out_id) || !IsMine(out)) continue;
+        // An output-storage wallet records a receive by its outputs alone.
+        const auto row = mapOutputs.find(COutPoint(out_id));
+        if (row != mapOutputs.end() && (row->second.state<TxStateInMempool>() || row->second.state<TxStateConfirmed>())) continue;
+        return false;
+    }
+    return true;
+}
+
+void CWallet::DropRedundantAggregates(const std::set<uint256>& aggregates)
+{
+    std::vector<uint256> redundant;
+    for (const uint256& txid : aggregates) {
+        const auto it = mapWallet.find(txid);
+        if (it != mapWallet.end() && IsStaleAggregate(it->second) && IsAggregateRedundant(it->second)) redundant.push_back(txid);
+    }
+    std::vector<uint256> zapped;
+    if (!redundant.empty() && ZapSelectTx(redundant, zapped) != DBErrors::LOAD_OK) {
+        throw std::runtime_error("DB error zapping replaced block transaction, load failed");
+    }
+}
+
 void CWallet::transactionAddedToMempool(const CTransactionRef& tx)
 {
     LOCK(cs_wallet);
+    // After a reorg the node returns the transactions a block tx merged. Put
+    // the records it replaced back before this one is synced, and forget the
+    // block tx only once nothing of ours is left that only it records.
+    const std::set<uint256> aggregates{StaleAggregatesSpending(*tx)};
+    for (const uint256& txid : aggregates) {
+        const CWalletTx& aggregate{mapWallet.at(txid)};
+        if (IsMergedInto(*tx, *aggregate.tx)) RestoreReplacedTxs(aggregate);
+    }
     SyncTransaction(tx, TxStateInMempool{});
 
     if (!IsWalletFlagSet(WALLET_FLAG_BLSCT_OUTPUT_STORAGE) || !tx->IsBLSCT()) {
@@ -2306,6 +2474,7 @@ void CWallet::transactionAddedToMempool(const CTransactionRef& tx)
             RefreshMempoolStatus(it->second, chain());
         }
     }
+    DropRedundantAggregates(aggregates);
 }
 
 void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason)
@@ -3740,7 +3909,11 @@ DBErrors CWallet::ZapSelectTx(std::vector<uint256>& vHashIn, std::vector<uint256
         }
         for (const Outid& out_id : it->second.tx->GetOutputIds()) {
             const auto row = mapOutputs.find(COutPoint(out_id));
-            if (merged_into.empty() || row == mapOutputs.end() || !row->second.state<TxStateConfirmed>()) {
+            // A row another mempool transaction carries is its record too,
+            // which re-delivering merged_into would not restore.
+            const bool carried_elsewhere{row != mapOutputs.end() && row->second.state<TxStateInMempool>() &&
+                                         !row->second.m_txid.IsNull() && row->second.m_txid != hash};
+            if (!carried_elsewhere && (merged_into.empty() || row == mapOutputs.end() || !row->second.state<TxStateConfirmed>())) {
                 zapped_outputs.emplace_back(out_id);
                 if (row != mapOutputs.end()) merging_txids.insert(merged_into.begin(), merged_into.end());
             }

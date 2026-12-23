@@ -18,6 +18,7 @@
 #include <kernel/chain.h>
 #include <consensus/amount.h>
 #include <deploymentstatus.h>
+#include <kernel/block_components.h>
 #include <kernel/chainparams.h>
 #include <kernel/chainstatemanager_opts.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
@@ -515,6 +516,10 @@ protected:
     //! Only the active chainstate has a mempool.
     CTxMemPool* m_mempool;
 
+    //! What the aggregates of recently connected blocks were built from, so that
+    //! a reorg can return those transactions to the mempool.
+    RecentBlockComponents m_block_components GUARDED_BY(::cs_main){MAX_REORG_COMPONENT_LISTS, MAX_REORG_COMPONENT_BYTES};
+
     //! Manages the UTXO set, which is a reflection of the contents of `m_chain`.
     std::unique_ptr<CoinsViews> m_coins_views;
 
@@ -790,6 +795,11 @@ private:
      * Passing fAddToMempool=false will skip trying to add the transactions back,
      * and instead just erase from the mempool as needed.
      */
+    /** Return to the mempool the components known of an aggregate it refused,
+     * and remove what spends outputs only the rest of it created. */
+    void ResubmitComponents(const CTransaction& aggregate, const std::vector<CTransactionRef>& components, std::vector<uint256>& added)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+
     void MaybeUpdateMempoolForReorg(
         DisconnectedBlockTransactions& disconnectpool,
         bool fAddToMempool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);

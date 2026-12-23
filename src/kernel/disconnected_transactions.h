@@ -10,6 +10,7 @@
 
 #include <list>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 /** Maximum bytes for transactions to store for processing during reorg */
@@ -42,6 +43,9 @@ private:
     std::list<CTransactionRef> queuedTx;
     using TxList = decltype(queuedTx);
     std::unordered_map<uint256, TxList::iterator, SaltedTxidHasher> iters_by_txid;
+    /** For a queued aggregate, the components of it the node knows, when
+     * those are not all of them. */
+    std::unordered_map<uint256, std::vector<CTransactionRef>, SaltedTxidHasher> m_known_components;
 
     /** Trim the earliest-added entries until we are within memory bounds. */
     std::vector<CTransactionRef> LimitMemoryUsage();
@@ -56,15 +60,29 @@ public:
 
     /** Add transactions from the block, iterating through vtx in reverse order. Callers should call
      * this function for blocks in descending order by block height.
-     * We assume that callers never pass multiple transactions with the same txid, otherwise things
-     * can go very wrong in removeForBlock due to queuedTx containing an item without a
-     * corresponding entry in iters_by_txid.
+     * A txid already queued is not queued again, and keeps the position it was first given, the
+     * later one in confirmation order. The components of two aggregates can repeat one, if the
+     * outputs it spends were created a second time.
      * @returns vector of transactions that were evicted for size-limiting.
      */
     [[nodiscard]] std::vector<CTransactionRef> AddTransactionsFromBlock(const std::vector<CTransactionRef>& vtx);
 
-    /** Remove any entries that are in this block. */
-    void removeForBlock(const std::vector<CTransactionRef>& vtx);
+    /** Record the components known of the queued aggregate `txid`, parents before children. */
+    void SetKnownComponents(const uint256& txid, std::vector<CTransactionRef> components);
+
+    /** Hand over what SetKnownComponents() recorded. Call before take(), which forgets it. */
+    std::unordered_map<uint256, std::vector<CTransactionRef>, SaltedTxidHasher> TakeKnownComponents()
+    {
+        auto known{std::move(m_known_components)};
+        m_known_components.clear();
+        return known;
+    }
+
+    /** Remove any entries that are in this block, by txid or inside its aggregate (see BlockOutids),
+     * and so for the known components.
+     * @returns those inside the aggregate, earliest confirmed first.
+     */
+    std::vector<CTransactionRef> removeForBlock(const std::vector<CTransactionRef>& vtx);
 
     size_t size() const { return queuedTx.size(); }
 
