@@ -80,3 +80,5 @@ development process and automated testing.
 ## License
 
 Distributed under the [MIT software license](/COPYING).
+
+Test line.
