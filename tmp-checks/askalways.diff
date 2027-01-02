@@ -1,0 +1,11 @@
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -3058,7 +3058,7 @@
+                     // again, as the reply may have been too short to start a
+                     // sync.
+                     peer.m_headers_asked_at_once = !peer.m_headers_asked_at_once;
+-                    if (peer.m_headers_asked_at_once) peer.m_headers_refused_tip = nullptr;
++                    peer.m_headers_refused_tip = nullptr;
+                     headers = {};
+                     return true;
+                 }

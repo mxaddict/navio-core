@@ -1,0 +1,10 @@
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -3047,7 +3047,6 @@
+                 if (released == chain_start_header) {
+                     // Cut off before releasing more, this sync has to be asked
+                     // for again.
+-                    peer.m_headers_asked_at_once = false;
+                 } else if (!FitsHeaderLimit(peer.m_sync_headers, 0)) {
+                     // Over the limit, so something was released.
+                     RefuseHeaders(pfrom, peer, *chain_start_header, *Assert(released), headers.size(), headers.back().GetHash());

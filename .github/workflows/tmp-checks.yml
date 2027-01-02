@@ -1,0 +1,88 @@
+name: tmp-checks
+on:
+  push:
+    branches: ['tmp/header-budget-checks']
+permissions:
+  contents: read
+jobs:
+  mutant:
+    name: 'mutant: ${{ matrix.patch }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { patch: none, line: 0 }
+          - { patch: askalways, line: 452 }
+          - { patch: norearm, line: 495 }
+          - { patch: neverclear, line: 455 }
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkgconf python3-zmq libevent-dev \
+            libboost-dev libsqlite3-dev libzmq3-dev systemtap-sdt-dev
+      - name: Apply the mutation
+        if: matrix.patch != 'none'
+        run: git apply --verbose "tmp-checks/${{ matrix.patch }}.diff"
+      - name: Build
+        env: { CC: clang, CXX: clang++ }
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_ZMQ=ON -DWITH_USDT=ON
+          cmake --build build -j"$(nproc)"
+      - name: Run the test, and compare with what is expected
+        run: |
+          set +e
+          build/test/functional/test_runner.py --ci --timeout-factor=2 \
+            --tmpdirprefix="${RUNNER_TEMP}" p2p_headers_storage_budget.py > out.log 2>&1
+          cat out.log
+          t='p2p_headers_storage_budget.py'
+          if [ "${{ matrix.patch }}" = none ]; then
+            grep -qE "^ALL .*Passed" out.log && grep -qE "^$t .*Passed" out.log && echo "EXPECTED: passed" && exit 0
+          else
+            grep -qE "^$t .*Failed" out.log && grep -qE "$t\", line ${{ matrix.line }}, in" out.log \
+              && echo "EXPECTED: failed at line ${{ matrix.line }}" && exit 0
+          fi
+          echo "UNEXPECTED"; grep -E "$t\", line" out.log; exit 1
+
+  pruning:
+    name: 'feature_pruning on both builds'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 20, path: head }
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkgconf python3-zmq libevent-dev \
+            libboost-dev libsqlite3-dev libzmq3-dev systemtap-sdt-dev
+      - name: Build both
+        env: { CC: clang, CXX: clang++ }
+        run: |
+          git -C head worktree add ../base ad7ad62e69eecc5df767bdbe64e96342a9534d91
+          for d in base head; do
+            cmake -S "$d" -B "$d/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$d/build" -j"$(nproc)"
+          done
+      - name: Run side by side, twice
+        run: |
+          df -h "${RUNNER_TEMP}"
+          for round in 1 2; do
+            for d in base head; do
+              mkdir -p "${RUNNER_TEMP}/$d-$round"
+              # Two runners started in the same second share a port range by
+              # default, hence the seed.
+              seed=$([ "$d" = base ] && echo 1000 || echo 5000)
+              (cd "$d" && python3 build/test/functional/feature_pruning.py --portseed="$seed" \
+                --timeout-factor=4 --tmpdir="${RUNNER_TEMP}/$d-$round/t" > "${RUNNER_TEMP}/$d-$round.log" 2>&1; echo "$d $round exit $?") &
+            done
+            wait
+            rm -rf "${RUNNER_TEMP:?}/base-$round" "${RUNNER_TEMP:?}/head-$round"
+          done
+          for round in 1 2; do for d in base head; do
+            echo "== $d $round"; grep -E 'INFO|ERROR' "${RUNNER_TEMP}/$d-$round.log" | cut -c1-160
+          done; done
+          ! grep -l 'Test failed' "${RUNNER_TEMP}"/*.log
