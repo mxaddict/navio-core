@@ -1,0 +1,11 @@
+--- a/src/blsct/pos/proof.h
++++ b/src/blsct/pos/proof.h
+@@ -162,7 +162,7 @@
+         } catch (const ElementCountError&) {
+             throw;
+         } catch (const std::ios_base::failure& e) {
+-            throw ProofOfStakeDecodeError{e};
++            throw;
+         }
+     }
+ 

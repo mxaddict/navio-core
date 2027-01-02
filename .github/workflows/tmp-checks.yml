@@ -1,0 +1,65 @@
+name: tmp-checks
+on:
+  push:
+    branches: ['tmp/pos-proof-checks']
+permissions:
+  contents: read
+jobs:
+  mutant:
+    name: 'mutant: ${{ matrix.patch }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # unit: test cases which must fail; step: the last step the functional
+          # test may log. Empty means that it has to pass.
+          - { patch: none, unit: '', step: '' }
+          - { patch: red1-no-penalty, unit: '', step: 'P2P: the sender of a block whose proof has ' }
+          - { patch: red2-noban-ignored, unit: '', step: 'P2P: a noban peer sending a proof that does not decode is kept' }
+          - { patch: red3-every-failure-penalised, unit: '', step: 'P2P: a block whose transactions do not decode is dropped' }
+          - { patch: red4-count-errors-penalised, unit: 'round_counts_out_of_bounds', step: 'P2P: the sender of a proof with too many rounds is kept' }
+          - { patch: red5-no-conversion, unit: 'malformed_points_and_scalars data_ending_inside_the_proof block_and_compact_block', step: 'P2P: the sender of a block whose proof has ' }
+          - { patch: red6-type-too-wide, unit: 'block_and_compact_block', step: 'P2P: a block whose transactions do not decode is dropped' }
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkgconf python3-zmq libevent-dev \
+            libboost-dev libsqlite3-dev libzmq3-dev systemtap-sdt-dev
+      - name: Apply the mutation
+        if: matrix.patch != 'none'
+        run: git apply --verbose "tmp-checks/${{ matrix.patch }}.diff"
+      - name: Build
+        env: { CC: clang, CXX: clang++ }
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+      - name: Run the tests, and compare with what is expected
+        env:
+          UNIT: ${{ matrix.unit }}
+          STEP: ${{ matrix.step }}
+        run: |
+          set +e
+          bad=0
+          t=$(find build -name test_navio -type f -perm -u+x | head -1)
+          "$t" --run_test=pos_proof_decode_tests --log_level=test_suite > unit.log 2>&1; urc=$?
+          cat unit.log
+          grep -q 'Entering test case "round_counts_out_of_bounds"' unit.log || { echo "UNEXPECTED: unit tests did not run"; bad=1; }
+          failed=$(grep -oE 'error: in "pos_proof_decode_tests/[a-z_]+"' unit.log | sed -E 's#.*/([a-z_]+)"#\1#' | sort -u | tr '\n' ' ' | sed 's/ $//')
+          want=$(echo "$UNIT" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/^ //; s/ $//')
+          if [ "$failed" = "$want" ]; then echo "unit EXPECTED: failed cases '$failed' (rc $urc)"; else echo "unit UNEXPECTED: failed '$failed', wanted '$want'"; bad=1; fi
+          build/test/functional/test_runner.py --ci --timeout-factor=2 \
+            --tmpdirprefix="${RUNNER_TEMP}" blsct_pos_block_relay.py > func.log 2>&1
+          cat func.log
+          if [ -z "$STEP" ]; then
+            if grep -qE '^blsct_pos_block_relay.py .*Passed' func.log; then echo "functional EXPECTED: passed"; else echo "functional UNEXPECTED"; bad=1; fi
+          else
+            last=$(sed -n '/Traceback/q;p' func.log | grep -E 'TestFramework \(INFO\)' | tail -1)
+            if grep -qE '^blsct_pos_block_relay.py .*Failed' func.log && [[ "$last" == *"$STEP"* ]]; then
+              echo "functional EXPECTED: failed in '$last'"
+            else echo "functional UNEXPECTED: last step '$last'"; bad=1; fi
+          fi
+          exit $bad

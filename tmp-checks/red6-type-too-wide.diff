@@ -1,0 +1,19 @@
+--- a/src/primitives/block.h
++++ b/src/primitives/block.h
+@@ -131,9 +131,13 @@
+     SERIALIZE_METHODS(CBlock, obj)
+     {
+         READWRITE(AsBase<CBlockHeader>(obj));
+-        if (obj.IsProofOfStake())
+-            READWRITE(obj.posProof, obj.vtx);
+-        else
++        if (obj.IsProofOfStake()) {
++            try {
++                READWRITE(obj.posProof, obj.vtx);
++            } catch (const std::ios_base::failure& e) {
++                throw blsct::ProofOfStakeDecodeError{e};
++            }
++        } else
+             READWRITE(obj.vtx);
+     }
+ 

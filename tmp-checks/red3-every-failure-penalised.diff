@@ -1,0 +1,10 @@
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -5793,6 +5793,7 @@
+         // Only encodings that no release produces are penalized.
+         Misbehaving(*peer, 100, "malformed proof of stake");
+     } catch (const std::exception& e) {
++        Misbehaving(*peer, 100, "decode failure");
+         LogPrint(BCLog::NET, "%s(%s, %u bytes): Exception '%s' (%s) caught\n", __func__, SanitizeString(msg.m_type), msg.m_message_size, e.what(), typeid(e).name());
+     } catch (...) {
+         LogPrint(BCLog::NET, "%s(%s, %u bytes): Unknown exception caught\n", __func__, SanitizeString(msg.m_type), msg.m_message_size);

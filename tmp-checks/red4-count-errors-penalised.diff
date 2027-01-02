@@ -1,0 +1,11 @@
+--- a/src/blsct/pos/proof.h
++++ b/src/blsct/pos/proof.h
+@@ -159,8 +159,6 @@
+             if (!BlstG1Point::BatchCheckSubgroup(std::span<const BlstG1Point>{collected.data(), collected.size()})) {
+                 throw std::ios_base::failure("ProofOfStake: G1 point failed subgroup check");
+             }
+-        } catch (const ElementCountError&) {
+-            throw;
+         } catch (const std::ios_base::failure& e) {
+             throw ProofOfStakeDecodeError{e};
+         }
